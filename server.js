@@ -3,7 +3,20 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { db, init, createUser, verifyUser } = require('./db');
+const {
+  db,
+  init,
+  createUser,
+  verifyUser,
+  createAgentApiKey,
+  listAgentApiKeys,
+  revokeAgentApiKey,
+  findAgentApiKeyByRaw,
+  touchAgentApiKey,
+  getAgentIdempotency,
+  saveAgentIdempotency,
+  logAgentAudit,
+} = require('./db');
 
 const PORT = Number(process.env.PORT || 3000);
 const ymExpr = (col) => `DATE_FORMAT(${col}, '%Y-%m')`;
@@ -218,6 +231,303 @@ async function userByQuickToken(req, url) {
   if (!token) return null;
   return await db.prepare('SELECT id, name, email FROM users WHERE quick_token = ?').get(token) || null;
 }
+
+// --- agent API (LLM integration) -------------------------------------------
+const AGENT_RATE = { windowMs: 60_000, max: 60 };
+const agentRateBuckets = new Map();
+
+function clientIp(req) {
+  const xf = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return xf || req.socket?.remoteAddress || 'unknown';
+}
+
+function agentRateLimit(keyId, ip) {
+  const now = Date.now();
+  const k = `${keyId || 'anon'}:${ip || 'unknown'}`;
+  const bucket = agentRateBuckets.get(k) || { count: 0, resetAt: now + AGENT_RATE.windowMs };
+  if (now > bucket.resetAt) {
+    bucket.count = 0;
+    bucket.resetAt = now + AGENT_RATE.windowMs;
+  }
+  bucket.count += 1;
+  agentRateBuckets.set(k, bucket);
+  // opportunistic cleanup
+  if (agentRateBuckets.size > 5000) {
+    for (const [kk, vv] of agentRateBuckets) if (now > vv.resetAt) agentRateBuckets.delete(kk);
+  }
+  return { ok: bucket.count <= AGENT_RATE.max, remaining: Math.max(0, AGENT_RATE.max - bucket.count), resetAt: bucket.resetAt };
+}
+
+function extractAgentKey(req) {
+  const auth = String(req.headers.authorization || '');
+  if (auth.startsWith('Bearer ')) return auth.slice(7).trim();
+  const x = String(req.headers['x-agent-key'] || '').trim();
+  return x || '';
+}
+
+function hasScope(keyRow, scope) {
+  const scopes = String(keyRow?.scopes || '').split(',').map((s) => s.trim()).filter(Boolean);
+  return scopes.includes(scope);
+}
+
+async function authenticateAgentRequest(req, res, { scope, action }) {
+  const rawKey = extractAgentKey(req);
+  const ip = clientIp(req);
+  if (!rawKey) {
+    await logAgentAudit({ action, status_code: 401, ip, detail: 'missing_key' });
+    sendJSON(res, 401, { error: 'Não autorizado.' });
+    return null;
+  }
+  const keyRow = await findAgentApiKeyByRaw(rawKey);
+  if (!keyRow) {
+    await logAgentAudit({ action, status_code: 401, ip, detail: 'invalid_key' });
+    sendJSON(res, 401, { error: 'Não autorizado.' });
+    return null;
+  }
+  const rl = agentRateLimit(keyRow.id, ip);
+  if (!rl.ok) {
+    res.setHeader('Retry-After', String(Math.ceil((rl.resetAt - Date.now()) / 1000)));
+    await logAgentAudit({ key_id: keyRow.id, user_id: keyRow.user_id, action, status_code: 429, ip, detail: 'rate_limited' });
+    sendJSON(res, 429, { error: 'Muitas requisições. Tente novamente em instantes.' });
+    return null;
+  }
+  if (scope && !hasScope(keyRow, scope)) {
+    await logAgentAudit({ key_id: keyRow.id, user_id: keyRow.user_id, action, status_code: 403, ip, detail: 'missing_scope' });
+    sendJSON(res, 403, { error: 'Acesso negado.' });
+    return null;
+  }
+  await touchAgentApiKey(keyRow.id).catch(() => {});
+  return { key: keyRow, ip };
+}
+
+// --- agent key management (UI, session auth) -------------------------------
+route('GET', '/api/agent/keys', async (req, res, params, body, user) => {
+  const rows = await listAgentApiKeys(user.id);
+  return sendJSON(res, 200, rows);
+});
+
+route('POST', '/api/agent/keys', async (req, res, params, body, user) => {
+  const name = String(body?.name || '').trim() || 'Agente LLM';
+  const created = await createAgentApiKey(user.id, name, 'agent:bootstrap,agent:write');
+  await logAgentAudit({ key_id: created.id, user_id: user.id, action: 'key_created', status_code: 201, ip: clientIp(req), detail: created.prefix });
+  return sendJSON(res, 201, {
+    ...created,
+    warning: 'Copie esta chave agora. Ela não será exibida novamente.',
+  });
+});
+
+route('DELETE', '/api/agent/keys/:id', async (req, res, params, body, user) => {
+  const ok = await revokeAgentApiKey(user.id, params.id);
+  if (!ok) return sendJSON(res, 404, { error: 'Chave não encontrada.' });
+  await logAgentAudit({ key_id: Number(params.id), user_id: user.id, action: 'key_revoked', status_code: 200, ip: clientIp(req) });
+  return sendJSON(res, 200, { ok: true });
+});
+
+// --- agent API (key auth) --------------------------------------------------
+const FUEL_TYPE_ALIASES = {
+  ethanol: 'Etanol',
+  etanol: 'Etanol',
+  alcool: 'Etanol',
+  álcool: 'Etanol',
+  gasoline: 'Gasolina',
+  gasolina: 'Gasolina',
+  gas: 'Gasolina',
+  diesel: 'Diesel',
+  diesel_s10: 'Diesel S10',
+  s10: 'Diesel S10',
+  gnv: 'GNV',
+  cng: 'GNV',
+  flex: 'Flex',
+};
+
+function normalizeFuelTypeName(v) {
+  const raw = String(v || '').trim();
+  if (!raw) return null;
+  const key = raw.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  return FUEL_TYPE_ALIASES[key] || raw;
+}
+
+function parseAgentDate(v) {
+  if (v instanceof Date && !isNaN(v)) return v.toISOString().slice(0, 10);
+  const s = String(v || '').trim();
+  if (!s) return null;
+  const m = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (m) return `${m[1]}-${m[2]}-${m[3]}`;
+  const br = s.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+  if (br) return `${br[3]}-${br[2]}-${br[1]}`;
+  const d = new Date(s);
+  if (!isNaN(d)) return d.toISOString().slice(0, 10);
+  return null;
+}
+
+function agentNum(v) {
+  if (v === null || v === undefined || v === '') return NaN;
+  const n = Number(String(v).replace(',', '.'));
+  return Number.isFinite(n) ? n : NaN;
+}
+
+async function findOrCreateNamed(userId, table, name, extraCols = {}) {
+  const n = String(name || '').trim();
+  if (!n) return null;
+  const ex = await db.prepare(`SELECT id FROM ${table} WHERE user_id = ? AND lower(name) = lower(?) LIMIT 1`).get(userId, n);
+  if (ex) return ex.id;
+  const cols = ['user_id', 'name', ...Object.keys(extraCols)];
+  const vals = [userId, n, ...Object.values(extraCols)];
+  const ins = await db.run(`INSERT INTO ${table} (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`, ...vals);
+  return Number(ins.lastInsertRowid);
+}
+
+route('GET', '/api/agent/bootstrap', async (req, res) => {
+  const auth = await authenticateAgentRequest(req, res, { scope: 'agent:bootstrap', action: 'bootstrap' });
+  if (!auth) return;
+  const { key, ip } = auth;
+  const vehicles = await db.prepare(
+    `SELECT id, name, plate, brand, model, fuel_type, tank_volume, odometer_unit, active
+       FROM vehicles WHERE user_id = ? ORDER BY active DESC, id ASC`,
+    key.user_id
+  ).all(key.user_id);
+  const fuels = await db.prepare('SELECT id, name FROM fuels WHERE user_id = ? AND active = 1 ORDER BY name', key.user_id).all(key.user_id);
+  await logAgentAudit({ key_id: key.id, user_id: key.user_id, action: 'bootstrap', status_code: 200, ip });
+  return sendJSON(res, 200, {
+    ok: true,
+    user: { id: key.user_id, name: key.user_name },
+    vehicles,
+    fuels,
+    contract: {
+      write_endpoint: '/api/agent/records',
+      method: 'POST',
+      required: ['type', 'data.vehicle_id'],
+      supported_types: ['refueling'],
+    },
+  });
+}, false);
+
+route('POST', '/api/agent/records', async (req, res, params, body) => {
+  const auth = await authenticateAgentRequest(req, res, { scope: 'agent:write', action: 'records_write' });
+  if (!auth) return;
+  const { key, ip } = auth;
+
+  const type = String(body?.type || '').trim().toLowerCase();
+  const data = body?.data && typeof body.data === 'object' ? body.data : null;
+  const idemKey = body?.idempotency_key ? String(body.idempotency_key).trim().slice(0, 128) : null;
+
+  if (!type || !data) {
+    await logAgentAudit({ key_id: key.id, user_id: key.user_id, action: 'records_write', status_code: 400, ip, detail: 'missing_type_or_data' });
+    return sendJSON(res, 400, { error: 'Campos obrigatórios: type, data.' });
+  }
+  if (type !== 'refueling') {
+    await logAgentAudit({ key_id: key.id, user_id: key.user_id, action: 'records_write', status_code: 400, ip, type, detail: 'unsupported_type' });
+    return sendJSON(res, 400, { error: 'Tipo não suportado no MVP. Use type="refueling".' });
+  }
+
+  if (idemKey) {
+    const existing = await getAgentIdempotency(key.id, idemKey);
+    if (existing) {
+      if (existing.type !== type) {
+        await logAgentAudit({ key_id: key.id, user_id: key.user_id, action: 'records_write', status_code: 409, ip, type, detail: 'idempotency_conflict' });
+        return sendJSON(res, 409, { error: 'idempotency_key já usada com outro tipo.' });
+      }
+      let payload = null;
+      try { payload = JSON.parse(existing.response_json); } catch {}
+      return sendJSON(res, 200, { ...(payload || { ok: true, type, id: existing.record_id }), idempotent: true });
+    }
+  }
+
+  // --- refueling ---
+  const vehicleId = Number(data.vehicle_id);
+  if (!Number.isFinite(vehicleId) || vehicleId <= 0) {
+    await logAgentAudit({ key_id: key.id, user_id: key.user_id, action: 'records_write', status_code: 400, ip, type, detail: 'missing_vehicle_id' });
+    return sendJSON(res, 400, { error: 'data.vehicle_id é obrigatório.' });
+  }
+  const vehicle = await db.prepare('SELECT id, name FROM vehicles WHERE id = ? AND user_id = ?').get(vehicleId, key.user_id);
+  if (!vehicle) {
+    await logAgentAudit({ key_id: key.id, user_id: key.user_id, action: 'records_write', status_code: 404, ip, type, detail: 'vehicle_not_found' });
+    return sendJSON(res, 404, { error: 'Veículo não encontrado.' });
+  }
+
+  const date = parseAgentDate(data.date);
+  if (!date) {
+    await logAgentAudit({ key_id: key.id, user_id: key.user_id, action: 'records_write', status_code: 400, ip, type, detail: 'invalid_date' });
+    return sendJSON(res, 400, { error: 'data.date inválida. Use YYYY-MM-DD.' });
+  }
+
+  const odometer = agentNum(data.odometer_km ?? data.odometer);
+  if (!Number.isFinite(odometer) || odometer < 0) {
+    await logAgentAudit({ key_id: key.id, user_id: key.user_id, action: 'records_write', status_code: 400, ip, type, detail: 'invalid_odometer' });
+    return sendJSON(res, 400, { error: 'data.odometer_km inválido.' });
+  }
+
+  let volume = agentNum(data.liters ?? data.volume);
+  let price = agentNum(data.price_per_liter_brl ?? data.price);
+  let total = agentNum(data.amount_brl ?? data.total);
+
+  const hasVolume = Number.isFinite(volume) && volume > 0;
+  const hasPrice = Number.isFinite(price) && price > 0;
+  const hasTotal = Number.isFinite(total) && total > 0;
+  if (!hasTotal && hasVolume && hasPrice) total = Number((volume * price).toFixed(2));
+  if (!hasVolume && hasTotal && hasPrice) volume = Number((total / price).toFixed(3));
+  if (!hasPrice && hasTotal && hasVolume) price = Number((total / volume).toFixed(3));
+
+  if (!Number.isFinite(total) || total < 0) total = 0;
+  if (!Number.isFinite(volume) || volume < 0) volume = 0;
+  if (!Number.isFinite(price) || price < 0) price = 0;
+
+  // if all 3 provided, allow small rounding tolerance
+  if (hasVolume && hasPrice && hasTotal) {
+    const expected = Number((volume * price).toFixed(2));
+    if (Math.abs(expected - total) > 0.05) {
+      await logAgentAudit({ key_id: key.id, user_id: key.user_id, action: 'records_write', status_code: 400, ip, type, detail: 'amount_mismatch' });
+      return sendJSON(res, 400, { error: 'Inconsistência: liters * price_per_liter_brl difere de amount_brl (tolerância R$0,05).' });
+    }
+  }
+
+  const fullTank = data.tank_full === true || data.tank_full === 1 || data.tank_full === 'true' ? 1 : 0;
+  const fuelName = normalizeFuelTypeName(data.fuel_type ?? data.fuel);
+  const stationName = data.station === null || data.station === undefined ? null : String(data.station).trim();
+  const notes = data.notes ? String(data.notes).slice(0, 500) : null;
+
+  const fuelId = fuelName ? await findOrCreateNamed(key.user_id, 'fuels', fuelName) : null;
+  const stationId = stationName ? await findOrCreateNamed(key.user_id, 'stations', stationName) : null;
+
+  const info = await db.prepare(`
+    INSERT INTO refuelings (user_id, vehicle_id, date, odometer, price, volume, total, full_tank, discount, fuel_id, station_id, notes)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+  `).run(key.user_id, vehicle.id, date, odometer, price, volume, total, fullTank, fuelId, stationId, notes);
+
+  const recordId = Number(info.lastInsertRowid);
+  const responsePayload = {
+    ok: true,
+    type: 'refueling',
+    id: recordId,
+    vehicle_id: vehicle.id,
+    normalized: {
+      date,
+      odometer_km: odometer,
+      liters: volume,
+      amount_brl: total,
+      price_per_liter_brl: price,
+      fuel_type: fuelName,
+      tank_full: !!fullTank,
+      station: stationName || null,
+    },
+  };
+
+  if (idemKey) {
+    try {
+      await saveAgentIdempotency(key.id, idemKey, type, recordId, responsePayload);
+    } catch (e) {
+      // unique conflict: another concurrent request won; return existing
+      const existing = await getAgentIdempotency(key.id, idemKey);
+      if (existing) {
+        let payload = null; try { payload = JSON.parse(existing.response_json); } catch {}
+        return sendJSON(res, 200, { ...(payload || { ok: true, type, id: existing.record_id }), idempotent: true });
+      }
+    }
+  }
+
+  await logAgentAudit({ key_id: key.id, user_id: key.user_id, action: 'records_write', status_code: 201, ip, type, record_id: recordId });
+  return sendJSON(res, 201, responsePayload);
+}, false);
 
 route('GET', '/api/quick-token', async (req, res, params, body, user) => {
   return sendJSON(res, 200, { token: await ensureQuickToken(user.id) });

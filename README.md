@@ -148,10 +148,58 @@ Campos aceitos: `vehicle_id`, `date` (YYYY-MM-DD), `odometer`, `volume`, `price`
 | `GET/POST` | `/api/quick-token` | Obter/regenerar token de abastecimento rápido |
 | `GET`  | `/api/quick/bootstrap` | Dados para quick page (token) |
 | `POST` | `/api/quick/refueling` | Criar abastecimento rápido (token) |
+| `GET/POST` | `/api/agent/keys` | Listar/criar chaves de agente (sessão web) |
+| `DELETE` | `/api/agent/keys/:id` | Revogar chave de agente (sessão web) |
+| `GET` | `/api/agent/bootstrap` | Handshake do agente: dados mínimos de veículos (Bearer key) |
+| `POST` | `/api/agent/records` | Gravar registro via agente (Bearer key) |
 | `GET/POST` | `/api/:resource` | Listar/criar recurso |
 | `GET/PUT/DELETE` | `/api/:resource/:id` | Ler/atualizar/excluir recurso |
 
 Recursos CRUD: `vehicles`, `fuels`, `stations`, `expense_types`, `service_types`, `income_types`, `reason_types`, `places`, `drivers`, `payment_methods`, `refuelings`, `expenses`, `services`, `incomes`, `routes`, `reminders`, `readings`.
+
+## Integração com agente (LLM)
+
+Fluxo seguro para um agente gravar dados:
+
+1. No Carango web, vá em **Configurações > Integração Agente (LLM)** e gere uma chave.
+2. Copie a chave no momento da criação (ela não é exibida novamente; o servidor armazena apenas hash).
+3. Faça handshake para descobrir o `vehicle_id`:
+
+```bash
+curl -s https://SEU_HOST/api/agent/bootstrap \
+  -H "Authorization: Bearer SUA_CHAVE"
+```
+
+4. Grave o abastecimento (contrato MVP, `vehicle_id` obrigatório):
+
+```bash
+curl -s -X POST https://SEU_HOST/api/agent/records \
+  -H "Authorization: Bearer SUA_CHAVE" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "type":"refueling",
+    "idempotency_key":"abast-2026-12-05-108494",
+    "data":{
+      "vehicle_id":1,
+      "date":"2026-12-05",
+      "odometer_km":108494,
+      "liters":15.254,
+      "amount_brl":70.00,
+      "price_per_liter_brl":4.59,
+      "fuel_type":"ethanol",
+      "tank_full":false,
+      "station":null
+    }
+  }'
+```
+
+Regras de segurança:
+- Use sempre HTTPS em produção.
+- Envie a chave apenas no header `Authorization: Bearer ...`.
+- A chave pode ser revogada/regenerada no Carango.
+- `vehicle_id` é obrigatório e validado contra a conta dona da chave.
+- `idempotency_key` evita duplicidade em retries do agente.
+- Rate limit e auditoria são aplicados no servidor.
 
 ## Teste E2E
 

@@ -188,6 +188,50 @@ async function ensureSchema() {
     CONSTRAINT fk_sess_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
 
+  await q(`CREATE TABLE IF NOT EXISTS agent_api_keys (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    user_id INT NOT NULL,
+    name VARCHAR(100) NOT NULL,
+    key_prefix VARCHAR(16) NOT NULL,
+    key_hash CHAR(64) NOT NULL,
+    scopes VARCHAR(255) NOT NULL DEFAULT 'agent:bootstrap,agent:write',
+    active TINYINT NOT NULL DEFAULT 1,
+    last_used_at DATETIME NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    revoked_at DATETIME NULL,
+    UNIQUE KEY uq_agent_key_hash (key_hash),
+    INDEX idx_agent_keys_user (user_id),
+    CONSTRAINT fk_agent_keys_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+
+  await q(`CREATE TABLE IF NOT EXISTS agent_idempotency (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    key_id INT NOT NULL,
+    idem_key VARCHAR(128) NOT NULL,
+    type VARCHAR(50) NOT NULL,
+    record_id INT NULL,
+    response_json TEXT NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE KEY uq_agent_idem (key_id, idem_key),
+    INDEX idx_agent_idem_key (key_id),
+    CONSTRAINT fk_agent_idem_key FOREIGN KEY (key_id) REFERENCES agent_api_keys(id) ON DELETE CASCADE
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+
+  await q(`CREATE TABLE IF NOT EXISTS agent_audit (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    key_id INT NULL,
+    user_id INT NULL,
+    action VARCHAR(50) NOT NULL,
+    status_code INT NOT NULL,
+    ip VARCHAR(64) NULL,
+    type VARCHAR(50) NULL,
+    record_id INT NULL,
+    detail VARCHAR(255) NULL,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_agent_audit_key (key_id),
+    INDEX idx_agent_audit_user (user_id)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`);
+
   try { await _pool.query("ALTER TABLE users ADD COLUMN quick_token VARCHAR(255)"); } catch {}
 }
 
@@ -214,6 +258,108 @@ async function verifyUser(email, password) {
   const { hash } = hashPassword(password, row.salt);
   if (!crypto.timingSafeEqual(Buffer.from(hash, 'hex'), Buffer.from(row.password_hash, 'hex'))) return null;
   return { id: row.id, name: row.name, email: row.email };
+}
+
+/* ---------- agent API keys ---------- */
+function hashAgentKey(raw) {
+  return crypto.createHash('sha256').update(String(raw)).digest('hex');
+}
+
+function generateAgentKey() {
+  const raw = 'ck_' + crypto.randomBytes(32).toString('base64url');
+  return {
+    raw,
+    prefix: raw.slice(0, 12),
+    hash: hashAgentKey(raw),
+  };
+}
+
+async function createAgentApiKey(userId, name, scopes = 'agent:bootstrap,agent:write') {
+  const safeName = String(name || 'Agente LLM').trim().slice(0, 100) || 'Agente LLM';
+  const safeScopes = String(scopes || 'agent:bootstrap,agent:write').trim().slice(0, 255);
+  const { raw, prefix, hash } = generateAgentKey();
+  const result = await db.run(
+    `INSERT INTO agent_api_keys (user_id, name, key_prefix, key_hash, scopes, active)
+     VALUES (?, ?, ?, ?, ?, 1)`,
+    userId, safeName, prefix, hash, safeScopes
+  );
+  return { id: Number(result.lastInsertRowid), name: safeName, prefix, scopes: safeScopes, key: raw };
+}
+
+async function listAgentApiKeys(userId) {
+  return await db.all(
+    `SELECT id, name, key_prefix, scopes, active, last_used_at, created_at, revoked_at
+       FROM agent_api_keys WHERE user_id = ? ORDER BY id DESC`,
+    userId
+  );
+}
+
+async function revokeAgentApiKey(userId, keyId) {
+  const result = await db.run(
+    `UPDATE agent_api_keys SET active = 0, revoked_at = CURRENT_TIMESTAMP
+      WHERE id = ? AND user_id = ? AND active = 1`,
+    Number(keyId), userId
+  );
+  return result.changes > 0;
+}
+
+async function findAgentApiKeyByRaw(raw) {
+  if (!raw || typeof raw !== 'string') return null;
+  const hash = hashAgentKey(raw);
+  const row = await db.get(
+    `SELECT k.id, k.user_id, k.name, k.key_prefix, k.key_hash, k.scopes, k.active,
+            u.name AS user_name, u.email AS user_email
+       FROM agent_api_keys k
+       JOIN users u ON u.id = k.user_id
+      WHERE k.key_hash = ? AND k.active = 1
+      LIMIT 1`,
+    hash
+  );
+  if (!row) return null;
+  // timing-safe compare on hashes
+  const a = Buffer.from(row.key_hash, 'hex');
+  const b = Buffer.from(hash, 'hex');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  return row;
+}
+
+async function touchAgentApiKey(keyId) {
+  await db.run('UPDATE agent_api_keys SET last_used_at = CURRENT_TIMESTAMP WHERE id = ?', Number(keyId));
+}
+
+async function getAgentIdempotency(keyId, idemKey) {
+  if (!idemKey) return null;
+  return await db.get(
+    `SELECT id, type, record_id, response_json FROM agent_idempotency WHERE key_id = ? AND idem_key = ? LIMIT 1`,
+    Number(keyId), String(idemKey)
+  );
+}
+
+async function saveAgentIdempotency(keyId, idemKey, type, recordId, responseJson) {
+  await db.run(
+    `INSERT INTO agent_idempotency (key_id, idem_key, type, record_id, response_json)
+     VALUES (?, ?, ?, ?, ?)`,
+    Number(keyId), String(idemKey), String(type), Number(recordId) || null, JSON.stringify(responseJson)
+  );
+}
+
+async function logAgentAudit(entry) {
+  try {
+    await db.run(
+      `INSERT INTO agent_audit (key_id, user_id, action, status_code, ip, type, record_id, detail)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      entry.key_id || null,
+      entry.user_id || null,
+      String(entry.action || 'unknown').slice(0, 50),
+      Number(entry.status_code || 0),
+      entry.ip ? String(entry.ip).slice(0, 64) : null,
+      entry.type ? String(entry.type).slice(0, 50) : null,
+      entry.record_id || null,
+      entry.detail ? String(entry.detail).slice(0, 255) : null
+    );
+  } catch (e) {
+    console.error('[agent-audit] falha ao registrar auditoria:', e.message);
+  }
 }
 
 /* ---------- seed ---------- */
@@ -261,4 +407,20 @@ async function seedDemoForUser(userId) {
     userId, v1, 'date', 'Troca de óleo', new Date(today.getFullYear(), today.getMonth() + 3, today.getDate()).toISOString().slice(0, 10), 180);
 }
 
-module.exports = { db, init, createUser, verifyUser, hashPassword };
+module.exports = {
+  db,
+  init,
+  createUser,
+  verifyUser,
+  hashPassword,
+  hashAgentKey,
+  generateAgentKey,
+  createAgentApiKey,
+  listAgentApiKeys,
+  revokeAgentApiKey,
+  findAgentApiKeyByRaw,
+  touchAgentApiKey,
+  getAgentIdempotency,
+  saveAgentIdempotency,
+  logAgentAudit,
+};

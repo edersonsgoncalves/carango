@@ -847,6 +847,9 @@ views.account = async function () {
   let qt = { token: '' };
   try { qt = await api('/api/quick-token'); } catch {}
   const quickUrl = `${location.origin}/quick.html?token=${encodeURIComponent(qt.token)}`;
+  let agentKeys = [];
+  try { agentKeys = await api('/api/agent/keys'); } catch {}
+  const apiBase = location.origin;
 
   $('#content').innerHTML = `
     <div class="page-title"><div><h2>Configurações</h2><p>Sua conta e preferências</p></div></div>
@@ -886,6 +889,41 @@ views.account = async function () {
         </div>
         <div class="sr-sub" style="margin-top:6px;line-height:1.5">
           <b>API:</b> <code>POST /api/quick/refueling?token=SEU_TOKEN</code> com JSON <code>{vehicle_id, date, odometer, volume, price, total, full_tank}</code>. Também útil para atalhos iOS/Android, Tasker ou webhooks (ex.: bot de WhatsApp via Twilio/Meta).
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h2>Integração Agente (LLM)</h2></div>
+      <div class="settings-row" style="flex-direction:column;align-items:stretch;gap:10px">
+        <div class="sr-body">
+          <div class="sr-title">Chave de API para agente</div>
+          <div class="sr-sub">Permite que um agente LLM faça handshake e grave registros com segurança. A chave fica vinculada à sua conta e deve ser enviada no header <code>Authorization: Bearer &lt;chave&gt;</code>. Guarde-a em segredo.</div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <input id="agentKeyName" placeholder="Nome do agente (ex.: Assistente WhatsApp)" style="flex:1;min-width:220px;padding:10px 12px;border:1px solid var(--divisor);border-radius:9px;font-size:13px">
+          <button class="btn sm" id="btnCreateAgentKey">Gerar chave</button>
+        </div>
+        <div id="agentKeyCreated" style="display:none;background:#f7fafb;border:1px solid #c8e6c9;border-radius:9px;padding:10px 12px">
+          <div style="font-weight:600;color:#2e7d32;margin-bottom:6px">Chave gerada (copie agora — não será exibida novamente)</div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <input id="agentKeyValue" readonly style="flex:1;min-width:220px;padding:10px 12px;border:1px solid var(--divisor);border-radius:9px;font-size:12px;background:#fff">
+            <button class="btn sm" id="btnCopyAgentKey">Copiar chave</button>
+          </div>
+        </div>
+        <div style="font-size:12.5px;background:#f7fafb;border:1px solid var(--divisor);border-radius:9px;padding:10px 12px;overflow:auto;line-height:1.6">
+          <div style="font-weight:600;margin-bottom:4px;color:#37474f">Handshake (obter veículos)</div>
+          <code style="white-space:pre;display:block">curl -s ${esc(apiBase)}/api/agent/bootstrap \\
+  -H "Authorization: Bearer SUA_CHAVE"</code>
+          <div style="font-weight:600;margin:10px 0 4px;color:#37474f">Gravar abastecimento (vehicle_id obrigatório)</div>
+          <code style="white-space:pre;display:block">curl -s -X POST ${esc(apiBase)}/api/agent/records \\
+  -H "Authorization: Bearer SUA_CHAVE" \\
+  -H "Content-Type: application/json" \\
+  -d '{"type":"refueling","idempotency_key":"abast-2026-12-05-108494","data":{"vehicle_id":1,"date":"2026-12-05","odometer_km":108494,"liters":15.254,"amount_brl":70.00,"price_per_liter_brl":4.59,"fuel_type":"ethanol","tank_full":false,"station":null}}'</code>
+        </div>
+        <div>
+          <div style="font-weight:600;margin:6px 0;color:#37474f">Chaves ativas</div>
+          <div id="agentKeysList">${agentKeys.length ? '' : '<div class="sr-sub">Nenhuma chave criada.</div>'}</div>
         </div>
       </div>
     </div>
@@ -975,6 +1013,46 @@ views.account = async function () {
     $('#quickUrl').value = `${location.origin}/quick.html?token=${encodeURIComponent(r.token)}`;
     $('#quickUrl').closest('.settings-row').querySelector('a.btn').href = $('#quickUrl').value;
     toast('Token regenerado.', 'ok');
+  };
+
+  const renderAgentKeys = (keys) => {
+    const el = $('#agentKeysList');
+    if (!el) return;
+    if (!keys.length) { el.innerHTML = '<div class="sr-sub">Nenhuma chave criada.</div>'; return; }
+    el.innerHTML = keys.map((k) => `
+      <div style="display:flex;gap:10px;align-items:center;justify-content:space-between;padding:10px 0;border-top:1px solid var(--divisor);flex-wrap:wrap">
+        <div>
+          <div style="font-weight:600;font-size:13.5px">${esc(k.name)} ${k.active ? '<span style="color:#2e7d32;font-size:12px">(ativa)</span>' : '<span style="color:#c62828;font-size:12px">(revogada)</span>'}</div>
+          <div class="sr-sub">Prefixo: <code>${esc(k.key_prefix)}…</code> · Criada: ${esc(String(k.created_at || '').slice(0, 19).replace('T',' '))}${k.last_used_at ? ` · Último uso: ${esc(String(k.last_used_at).slice(0,19).replace('T',' '))}` : ''}</div>
+        </div>
+        ${k.active ? `<button class="btn sm ghost" data-revoke-agent-key="${k.id}">Revogar</button>` : ''}
+      </div>`).join('');
+    el.querySelectorAll('[data-revoke-agent-key]').forEach((btn) => {
+      btn.onclick = async () => {
+        if (!confirm('Revogar esta chave? O agente perderá acesso imediatamente.')) return;
+        await api(`/api/agent/keys/${btn.dataset.revokeAgentKey}`, { method: 'DELETE' });
+        agentKeys = await api('/api/agent/keys');
+        renderAgentKeys(agentKeys);
+        toast('Chave revogada.', 'ok');
+      };
+    });
+  };
+  renderAgentKeys(agentKeys);
+
+  $('#btnCreateAgentKey').onclick = async () => {
+    const name = ($('#agentKeyName').value || '').trim() || 'Agente LLM';
+    const r = await api('/api/agent/keys', { method: 'POST', body: { name } });
+    $('#agentKeyCreated').style.display = 'block';
+    $('#agentKeyValue').value = r.key;
+    $('#agentKeyName').value = '';
+    agentKeys = await api('/api/agent/keys');
+    renderAgentKeys(agentKeys);
+    toast('Chave criada. Copie agora.', 'ok');
+  };
+  $('#btnCopyAgentKey').onclick = async () => {
+    const v = $('#agentKeyValue').value;
+    try { await navigator.clipboard.writeText(v); toast('Chave copiada.', 'ok'); }
+    catch { $('#agentKeyValue').select(); document.execCommand('copy'); toast('Chave copiada.', 'ok'); }
   };
 
   const IMP_MODELS = {
